@@ -156,10 +156,12 @@ peaks. When `wp_preheat_enabled` is true it replaces the block scheduler above f
 | `preheat_comfort_windows` | list | `[]` | Time/day windows raising the minimum room temperature |
 | `preheat_setpoint_resolution` | number | `0.5` | Commanded-setpoint rounding step (°C) |
 | `preheat_penalty_per_c` | number | `0.0` | Cost per °C above the floor per slot (€); raise to smooth the setpoint |
-| `thermal_heat_loss_kw_per_c` | number | `0.024` | Heat-loss coefficient UA (kW/°C) |
-| `thermal_heat_capacity_kwh_per_c` | number | `1.5` | Slab heat capacity (kWh/°C) |
-| `thermal_max_heat_kw` | number | `5.0` | Maximum useful heat delivery (kW) |
-| `thermal_cop_ref` / `thermal_cop_slope` / `thermal_cop_tout_ref` | number | `3.5` / `0.08` / `7.0` | Outside-temperature COP model |
+| `thermal_heat_loss_kw_per_c` | number | `0.173` | Heat-loss coefficient UA (kW of heat per °C) |
+| `thermal_heat_capacity_kwh_per_c` | number | `52.0` | House heat capacity (kWh of heat per °C) |
+| `thermal_free_gain_kw` | number | `0.79` | Free heat gains (kW): people, appliances, sun, ventilation recovery |
+| `thermal_max_heat_kw` | number | `4.0` | Deliverable heat while heating (kW), at 0 °C outside when the slope is set |
+| `thermal_max_heat_slope_kw_per_c` | number | `-0.17` | Change in deliverable heat per °C outside (kW/°C) |
+| `thermal_cop_ref` / `thermal_cop_slope` / `thermal_cop_tout_ref` | number | `4.0` / `0.0` / `7.0` | Outside-temperature COP model |
 
 Requires `inside_temp_sensor`, and the device's `start` action must set the zone to `{setpoint}`.
 See [Heat Pump Pre-Heating](heat_pump_preheat.md) for the full reference.

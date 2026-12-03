@@ -147,12 +147,20 @@ class Device(BaseModel):
     preheat_comfort_windows: List[ComfortWindow] = Field(default_factory=list, description="Occupancy windows raising the minimum room temperature at certain times/days")
     preheat_setpoint_resolution: float = Field(default=0.5, description="Rounding step for the commanded setpoint (°C)")
     preheat_penalty_per_c: float = Field(default=0.0, description="Extra cost per °C above the comfort floor per slot (EUR) — a linear stand-in for the lower COP of carrying the slab hotter; 0 disables")
-    # Thermal (first-order RC) model parameters — defaults seeded from a 10-day energy-balance fit; tune per house.
-    thermal_heat_loss_kw_per_c: float = Field(default=0.024, description="Steady-state heat-loss coefficient UA (kW per °C inside/outside difference)")
-    thermal_heat_capacity_kwh_per_c: float = Field(default=1.5, description="Effective slab heat capacity (kWh per °C) — energy to raise the house 1 °C")
-    thermal_max_heat_kw: float = Field(default=5.0, description="Maximum useful heat the system can deliver (kW) — caps the pre-charge rate")
-    thermal_cop_ref: float = Field(default=3.5, description="Reference heating COP at thermal_cop_tout_ref outside temperature")
-    thermal_cop_slope: float = Field(default=0.08, description="COP change per °C of outside temperature (higher when milder)")
+    preheat_smoothing_weight: float = Field(default=0.1, description="L1 penalty (EUR per kWh of slot-to-slot heat-rate change) that keeps the heat pump at a consistent temperature in flat-price periods instead of cycling on/off. Higher = steadier (only coasts on bigger price gaps); 0 disables")
+    preheat_peak_coast_enabled: bool = Field(default=True, description="Reshape commands around price peaks so a real (deadband) heat pump pre-heats in the cheap slots BEFORE a peak and coasts through it with the pump off, instead of cycling at the comfort floor during the peak. Fires only where the optimizer's own chosen buffer is worth a discrete setpoint step (a genuinely profitable peak), so modest peaks are left as a gentle hold — it never heats on a peak too small to pay for it. Set False to command the raw per-slot optimum")
+    # Thermal (first-order RC) model parameters, all in *metered heat* (the pump's yield, kW_th) so
+    # electricity = heat / COP. Defaults fitted 2026-12-03 for this house from 10 days of ebusd
+    # history (room temp, outside temp, `hmu_currentyieldpower`): 24 h-ahead room-temp RMSE 0.16 °C
+    # vs 0.44 °C (+0.57 °C bias) for the previous UA=0.024/C=6 set, which had been fitted against the
+    # electricity counter and so under-stated cold-day demand. Re-fit with scripts/fit_thermal_model.py.
+    thermal_heat_loss_kw_per_c: float = Field(default=0.173, description="Steady-state heat-loss coefficient UA (kW of heat per °C inside/outside difference)")
+    thermal_heat_capacity_kwh_per_c: float = Field(default=52.0, description="Effective heat capacity (kWh of heat per °C) — energy to raise the house 1 °C. With UA it sets the coast rate (τ = C/UA ≈ 300 h here). Fit together with UA and the free gains from metered heat (scripts/fit_thermal_model.py); larger = slower to heat and to cool.")
+    thermal_free_gain_kw: float = Field(default=0.79, description="Free heat gains (kW) from occupants, appliances, sun and ventilation heat recovery, offsetting the passive loss: heat demand ≈ UA·(Tin−Tout) − gains. 0 = none")
+    thermal_max_heat_kw: float = Field(default=4.0, description="Heat the pump can deliver on average while enabled (kW), at 0 °C outside when thermal_max_heat_slope_kw_per_c is set, otherwise at any temperature. A weather-compensated pump runs a fixed heat curve, so the floor accepts ≈ k·(flow target − room); caps how fast the planner can pre-charge")
+    thermal_max_heat_slope_kw_per_c: float = Field(default=-0.17, description="Change in deliverable heat per °C of outside temperature (kW/°C; negative = more heat when colder, as the heat curve raises the flow temperature). 0 = constant thermal_max_heat_kw")
+    thermal_cop_ref: float = Field(default=4.0, description="Reference heating COP at thermal_cop_tout_ref outside temperature (metered: heat yield ÷ electricity)")
+    thermal_cop_slope: float = Field(default=0.0, description="COP change per °C of outside temperature (higher when milder). Metered ≈ 0 for this low-flow-temperature floor system (COP ~4.0 from −8 to +10 °C)")
     thermal_cop_tout_ref: float = Field(default=7.0, description="Outside temperature (°C) at which COP equals thermal_cop_ref")
     # EV-specific options (only used when type='ev')
     solar_charge_only: bool = Field(default=False, description="When True, the EV charger is controlled by solar surplus only (bypasses the load watcher). Mutually exclusive with ev_deadline_charge_enabled — an EV device must set exactly one of the two to be scheduled at all.")
@@ -333,9 +341,11 @@ def load_default_config() -> DevicesConfig:
             preheat_comfort_default_min_temp=19.5,
             preheat_comfort_windows=[
                 ComfortWindow(start="23:00", end="06:30", min_temp=19.5),                    # asleep
-                ComfortWindow(start="06:30", end="08:30", min_temp=20.5),                    # home morning
-                ComfortWindow(start="17:00", end="23:00", min_temp=20.5),                    # home evening
-                ComfortWindow(start="08:30", end="17:00", min_temp=20.5, days=["sat", "sun"]),  # home weekends
+                # Home windows temporarily lowered 20.5 -> 19.5 for the 2026-12-03 price spike;
+                # restore to 20.5 afterwards.
+                ComfortWindow(start="06:30", end="08:30", min_temp=19.5),                    # home morning
+                ComfortWindow(start="17:00", end="23:00", min_temp=19.5),                    # home evening
+                ComfortWindow(start="08:30", end="17:00", min_temp=19.5, days=["sat", "sun"]),  # home weekends
             ],
             start=ActionSet(mqtt=[
                 MQTTAction(topic="ebusd/700/z2sfmode/set", topic_get="ebusd/700/z2sfmode/get", payload="veto"),
@@ -366,7 +376,10 @@ def load_default_config() -> DevicesConfig:
             battery_capacity_kwh=14.3,
             battery_charge_speed_kw=3.5,
             battery_min_soc_percent=10.0,
-            battery_max_soc_percent=50.0,
+            # LP ceiling only — the LP decides how far to actually charge. Keep the Deye
+            # prog*_capacity values in charge_start / discharge_stop / solar_only_stop equal to
+            # this, or the inverter stops grid-charging (or leaks a "hold" slot) below it.
+            battery_max_soc_percent=90.0,
             load_management=LoadManagement(
                 instantaneous_load_entity="sensor.deye_battery_power",
                 instantaneous_load_entity_unit="W",
@@ -386,12 +399,12 @@ def load_default_config() -> DevicesConfig:
                 )
             ),
             charge_start=ActionSet(entity=[
-                EntityAction(service="number/set_value", entity_id="number.deye_prog1_capacity", value=50),
-                EntityAction(service="number/set_value", entity_id="number.deye_prog2_capacity", value=50),
-                EntityAction(service="number/set_value", entity_id="number.deye_prog3_capacity", value=50),
-                EntityAction(service="number/set_value", entity_id="number.deye_prog4_capacity", value=50),
-                EntityAction(service="number/set_value", entity_id="number.deye_prog5_capacity", value=50),
-                EntityAction(service="number/set_value", entity_id="number.deye_prog6_capacity", value=50),
+                EntityAction(service="number/set_value", entity_id="number.deye_prog1_capacity", value=90),
+                EntityAction(service="number/set_value", entity_id="number.deye_prog2_capacity", value=90),
+                EntityAction(service="number/set_value", entity_id="number.deye_prog3_capacity", value=90),
+                EntityAction(service="number/set_value", entity_id="number.deye_prog4_capacity", value=90),
+                EntityAction(service="number/set_value", entity_id="number.deye_prog5_capacity", value=90),
+                EntityAction(service="number/set_value", entity_id="number.deye_prog6_capacity", value=90),
                 EntityAction(service="select/select_option", entity_id="select.deye_prog1_charge", option="Allow Grid"),
                 EntityAction(service="select/select_option", entity_id="select.deye_prog2_charge", option="Allow Grid"),
                 EntityAction(service="select/select_option", entity_id="select.deye_prog3_charge", option="Allow Grid"),
@@ -422,12 +435,12 @@ def load_default_config() -> DevicesConfig:
                 EntityAction(service="select/select_option", entity_id="select.deye_prog6_charge", option="No Grid or Gen"),
             ]),
             discharge_stop=ActionSet(entity=[
-                EntityAction(service="number/set_value", entity_id="number.deye_prog1_capacity", value=80),
-                EntityAction(service="number/set_value", entity_id="number.deye_prog2_capacity", value=80),
-                EntityAction(service="number/set_value", entity_id="number.deye_prog3_capacity", value=80),
-                EntityAction(service="number/set_value", entity_id="number.deye_prog4_capacity", value=80),
-                EntityAction(service="number/set_value", entity_id="number.deye_prog5_capacity", value=80),
-                EntityAction(service="number/set_value", entity_id="number.deye_prog6_capacity", value=80),
+                EntityAction(service="number/set_value", entity_id="number.deye_prog1_capacity", value=90),
+                EntityAction(service="number/set_value", entity_id="number.deye_prog2_capacity", value=90),
+                EntityAction(service="number/set_value", entity_id="number.deye_prog3_capacity", value=90),
+                EntityAction(service="number/set_value", entity_id="number.deye_prog4_capacity", value=90),
+                EntityAction(service="number/set_value", entity_id="number.deye_prog5_capacity", value=90),
+                EntityAction(service="number/set_value", entity_id="number.deye_prog6_capacity", value=90),
             ]),
             solar_only_start=ActionSet(entity=[
                 EntityAction(service="number/set_value", entity_id="number.deye_prog1_capacity", value=15),
@@ -444,12 +457,12 @@ def load_default_config() -> DevicesConfig:
                 EntityAction(service="select/select_option", entity_id="select.deye_prog6_charge", option="No Grid or Gen"),
             ]),
             solar_only_stop=ActionSet(entity=[
-                EntityAction(service="number/set_value", entity_id="number.deye_prog1_capacity", value=50),
-                EntityAction(service="number/set_value", entity_id="number.deye_prog2_capacity", value=50),
-                EntityAction(service="number/set_value", entity_id="number.deye_prog3_capacity", value=50),
-                EntityAction(service="number/set_value", entity_id="number.deye_prog4_capacity", value=50),
-                EntityAction(service="number/set_value", entity_id="number.deye_prog5_capacity", value=50),
-                EntityAction(service="number/set_value", entity_id="number.deye_prog6_capacity", value=50),
+                EntityAction(service="number/set_value", entity_id="number.deye_prog1_capacity", value=90),
+                EntityAction(service="number/set_value", entity_id="number.deye_prog2_capacity", value=90),
+                EntityAction(service="number/set_value", entity_id="number.deye_prog3_capacity", value=90),
+                EntityAction(service="number/set_value", entity_id="number.deye_prog4_capacity", value=90),
+                EntityAction(service="number/set_value", entity_id="number.deye_prog5_capacity", value=90),
+                EntityAction(service="number/set_value", entity_id="number.deye_prog6_capacity", value=90),
             ]),
             block_grid_export_start=ActionSet(entity=[
                 EntityAction(service="switch/turn_off", entity_id="switch.deye_solar_export"),

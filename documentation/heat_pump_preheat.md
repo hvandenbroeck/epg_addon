@@ -27,11 +27,17 @@ For each enabled device the planner solves, over every slot of the horizon:
   slot, linked by a first-order RC thermal model
 
   ```
-  C · (T[i+1] − T[i]) = q[i] − UA · (T[i] − Tout[i]) · Δt
+  C · (T[i+1] − T[i]) = q[i] − UA · (T[i] − Tout[i]) · Δt + G · Δt
+  0 ≤ q[i] ≤ (Qmax + Qslope · Tout[i]) · Δt
   ```
 
-  where `C` is the slab heat capacity (kWh/°C), `UA` the heat-loss coefficient (kW/°C), `Tout` the
-  forecast outside temperature, and `Δt` the slot length in hours.
+  where `C` is the house's heat capacity (kWh/°C), `UA` the heat-loss coefficient (kW/°C), `G` the
+  free heat gains (people, appliances, sun, ventilation heat recovery), `Tout` the forecast outside
+  temperature and `Δt` the slot length in hours. All of these are in **metered heat** (the pump's
+  heat output), so electricity is `q / COP`. The capacity line is the pump's *weather-dependent*
+  limit: a weather-compensated pump runs a fixed heat curve, so the floor only accepts so much heat
+  at that flow temperature — more when it is cold, less when it is mild. On a cold night most of it
+  is already needed just to hold the temperature, which is why pre-charging is a mild-weather tool.
 - **Comfort:** `T[i]` is kept within `[comfort_floor[i], preheat_max_setpoint]`. The floor varies by
   time of day from your occupancy windows. A soft slack keeps the problem feasible when the floor
   physically cannot be held (e.g. the coldest hour at a low heat rate), sacrificing comfort only as
@@ -52,10 +58,26 @@ against the measured room temperature, so it tracks reality as the house warms o
 
 ### Example behaviour
 
-With a sharp evening price peak (17:00–21:00) the planner pre-heats the slab in the cheaper hour
-just before, then delivers **no heat during the peak**, letting the room coast down along the
-comfort floor — buying the same comfort for roughly a third less, with the heat stored before the
-expensive window.
+With a sharp evening price peak (17:00–21:00) the planner pre-heats the slab in the cheaper hours
+just before (commanding a setpoint a step above the comfort floor), then commands a **setback
+through the peak** so the pump stays off and the room coasts down along the comfort floor — buying
+the same comfort for roughly a third less, with the heat stored before the expensive window.
+
+The same command shaping (`preheat_peak_coast_enabled`) also handles a **comfort-floor step-up that
+lands on a price rise** — e.g. the morning floor jumping to 20.5 °C at 06:30 just as prices climb to
+a morning peak. Because this is a very-high-mass house, reaching the new floor takes hours, so the
+planner commits the climb in the cheap pre-dawn hours and arrives at the floor *before* the peak,
+rather than heating hard *through* the peak to catch up (and still falling short). The amount of
+pre-heat tracks the price signal: it only ever commands into slots cheaper than the peak, so the
+comfort heat that must be spent anyway is simply shifted to the cheapest hours. A genuinely
+expensive peak additionally gets a buffer above the floor (so the pump fully coasts through it); a
+floor step-up into a milder peak is pre-heated just to *meet* the floor, without over-warming.
+
+The setback through a peak is only applied when the model says the house **can** coast through it
+without dropping below the floor. On a cold weekday where prices are high from morning to night,
+the pump cannot pre-charge enough, and a 19.5 °C setback all afternoon would just let the room sag
+and force a flat-out catch-up *in* the evening peak that still misses 20.5 °C. In that case the
+planner keeps heating in the run's cheapest hours instead — comfort first, then cost.
 
 ## Configuration
 
@@ -79,9 +101,11 @@ unused in this mode.
     { "start": "17:00", "end": "23:00", "min_temp": 20.5 },
     { "start": "08:30", "end": "17:00", "min_temp": 20.5, "days": ["sat", "sun"] }
   ],
-  "thermal_heat_loss_kw_per_c": 0.024,
-  "thermal_heat_capacity_kwh_per_c": 1.5,
-  "thermal_max_heat_kw": 5.0,
+  "thermal_heat_loss_kw_per_c": 0.173,
+  "thermal_heat_capacity_kwh_per_c": 52.0,
+  "thermal_free_gain_kw": 0.79,
+  "thermal_max_heat_kw": 4.0,
+  "thermal_max_heat_slope_kw_per_c": -0.17,
   "start": {
     "mqtt": [
       { "topic": "ebusd/700/z2sfmode/set", "payload": "veto" },
@@ -108,12 +132,16 @@ unused in this mode.
 | `preheat_comfort_default_min_temp` | number | `19.5` | Minimum room temperature when no comfort window matches (the "away"/default floor) |
 | `preheat_comfort_windows` | list | `[]` | Occupancy windows raising the minimum room temperature at certain times/days (see below) |
 | `preheat_setpoint_resolution` | number | `0.5` | Rounding step for the commanded setpoint (°C) |
-| `preheat_penalty_per_c` | number | `0.0` | Extra cost per °C above the comfort floor per slot (€); raise it to smooth the setpoint and reduce micro-cycling |
-| `thermal_heat_loss_kw_per_c` | number | `0.024` | Heat-loss coefficient UA (kW per °C inside/outside difference) |
-| `thermal_heat_capacity_kwh_per_c` | number | `1.5` | Effective slab heat capacity (kWh per °C) — energy to raise the house 1 °C |
-| `thermal_max_heat_kw` | number | `5.0` | Maximum useful heat the system can deliver (kW) — caps the pre-charge rate |
-| `thermal_cop_ref` | number | `3.5` | Reference heating COP at `thermal_cop_tout_ref` outside temperature |
-| `thermal_cop_slope` | number | `0.08` | COP change per °C of outside temperature (higher when milder) |
+| `preheat_penalty_per_c` | number | `0.0` | Extra cost per °C above the comfort floor per slot (€); raise to discourage carrying the slab hotter than needed |
+| `preheat_smoothing_weight` | number | `0.1` | L1 penalty (€ per kWh of slot-to-slot heat-rate change) keeping a consistent temperature in flat-price periods instead of on/off cycling; higher = steadier, only coasts on bigger price gaps; 0 disables |
+| `preheat_peak_coast_enabled` | bool | `true` | Reshape commands around price peaks so a real (deadband) pump reaches the right temperature in the cheap slots **before** a peak and coasts/holds **through** it, instead of heating during the peak. It pre-heats to *meet* a comfort-floor step-up that lands on a price rise (cold morning), and to a *buffer above* the floor for a clearly-expensive peak (so the pump fully coasts). Only ever pre-charges into slots cheaper than the peak, so it shifts mandatory comfort heat to the cheapest hours rather than heating for no saving — and skips the pre-charge entirely when the house will coast into the peak warm enough on its own. The pre-charge setpoint is rounded *up* (the pump only starts ~0.2 °C below its setpoint), and the setback through the peak is skipped when the house cannot coast through it without dropping below the floor. Set `false` to command the raw per-slot optimum |
+| `thermal_heat_loss_kw_per_c` | number | `0.173` | Heat-loss coefficient UA (kW of heat per °C inside/outside difference) |
+| `thermal_heat_capacity_kwh_per_c` | number | `52.0` | Effective heat capacity (kWh of heat per °C) — energy to raise the house 1 °C. With UA it sets the coast rate (τ = C/UA). Larger = slower to heat/cool |
+| `thermal_free_gain_kw` | number | `0.79` | Free heat gains (kW) — occupants, appliances, sun, ventilation heat recovery. Heat demand ≈ UA·(Tin−Tout) − gains; `0` = none |
+| `thermal_max_heat_kw` | number | `4.0` | Heat the pump delivers on average while heating is enabled (kW) — at 0 °C outside when `thermal_max_heat_slope_kw_per_c` is set, otherwise always. Caps the pre-charge rate |
+| `thermal_max_heat_slope_kw_per_c` | number | `-0.17` | Change in deliverable heat per °C of outside temperature (kW/°C); negative because the heat curve runs a hotter flow when it is colder. `0` = constant |
+| `thermal_cop_ref` | number | `4.0` | Reference heating COP at `thermal_cop_tout_ref` outside temperature (metered heat ÷ electricity) |
+| `thermal_cop_slope` | number | `0.0` | COP change per °C of outside temperature (higher when milder); ≈ 0 for a low-flow-temperature floor system |
 | `thermal_cop_tout_ref` | number | `7.0` | Outside temperature (°C) at which COP equals `thermal_cop_ref` |
 
 #### Comfort windows
@@ -128,15 +156,29 @@ Each window is `{ "start": "HH:MM", "end": "HH:MM", "min_temp": <°C>, "days": [
 
 ### Tuning the thermal model
 
-The defaults were seeded from a 10-day energy-balance fit of a well-insulated underfloor house and
-are a reasonable starting point, but `UA` and `C` are house-specific:
+The defaults were fitted (2026-12-03) to 10 days of a well-insulated underfloor house, outside
+−7…+10 °C, and are a reasonable starting point, but they are house-specific. **Fit them against the
+pump's metered heat output, not its electricity counter** — the planner works in heat and divides by
+the COP itself, so a UA fitted on electricity under-states demand ~4× and, worse, gets the cold-day
+slope wrong (the planner then believes it can pre-charge on cold nights when the pump has no
+headroom).
 
-- **`thermal_heat_loss_kw_per_c` (UA)** — estimate from steady energy use: `UA ≈ average heating
-  power (kW) ÷ average (inside − outside) temperature difference (°C)`.
-- **`thermal_heat_capacity_kwh_per_c` (C)** — how much energy raises the house 1 °C. Larger = slower
-  house = more aggressive pre-heating is safe. Because the time constant `τ = C ÷ UA` is far longer
-  than the ~32 h horizon for a slab, the plan is fairly insensitive to the exact value; start
-  conservative and increase it if the house holds heat better than the plan expects.
+```
+python3 scripts/fit_thermal_model.py [days_back]     # from the SSH add-on shell, read-only
+```
+
+pulls room/outside temperature and the pump's heat output (`sensor.ebusd_hmu_currentyieldpower_2`)
+from Home Assistant history, fits `UA`, `G` and `C` by minimising 24 h-ahead room-temperature
+prediction error, measures the deliverable heat while heating is enabled vs outside temperature, and
+prints the fields to set. For this house: RMSE 0.16 °C with the fit vs 0.44 °C (+0.57 °C bias) for
+the previous `UA 0.024 / C 6 / no gains` set. Re-run it after a much colder spell — the cold end is
+where the planner most needs to be right.
+
+- **`UA`, `G`, `C`** trade off along a ridge (a slightly higher UA with higher gains predicts almost
+  the same); what matters is the predicted demand `UA·(Tin−Tout) − G` and the coast rate τ = C/UA
+  (≈ 300 h here). A pump-off coast alone only measures τ, not the scale.
+- **`thermal_max_heat_kw` / `thermal_max_heat_slope_kw_per_c`** — from periods when heating was
+  enabled and the room stayed below the setpoint (the pump was capacity-limited, not idling).
 - **`preheat_max_setpoint`** — the pre-heat ceiling. Higher allows more load shifting but runs the
   slab (and flow temperature) hotter, which lowers COP; raise it only if your comfort allows.
 
@@ -153,6 +195,12 @@ are a reasonable starting point, but `UA` and `C` are house-specific:
 
 - Logs: look for `🔥 wp: thermal LP plan — deliver … kWh heat …` at 16:05 and every 15 minutes, and
   `📅 Scheduled WP SETPOINT <value>°C at …` from the scheduler.
+- Check when the compressor **actually ran**, not just the commanded setpoint: the pump only starts
+  once the room is a little below the setpoint and then runs in fixed bursts, so heat can land in
+  other slots than the plan's. `python3 scripts/assess_preheat.py [hours]` (from the SSH add-on)
+  reconstructs every run from `sensor.ebusd_hmu_currentconsumedpower_2` /
+  `currentyieldpower_2`, splits space heating from hot water, and shows the price paid per run and
+  per day — see [preheat_review_log.md](preheat_review_log.md).
 - The schedule doc (`db.json`, and the web UI Gantt) shows `wp` ranges carrying a `setpoint` value;
   `thermal_plan_summary` records the economics and `predictions.thermal_temp` the predicted room
   temperature trajectory.

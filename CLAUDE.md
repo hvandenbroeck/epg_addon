@@ -80,6 +80,39 @@ globals (not re-read per request — restart the process to pick up changes):
      device's `start` action with `{setpoint}` in the payload (no per-range stop — the next range
      overrides and the device verifier holds it between). Outside-temp forecast is fetched once
      (daily) via `forecasting/weather.py` and cached in the schedule doc as `outside_temp_forecast`.
+     After the LP, `_shape_peak_coast` (on by `preheat_peak_coast_enabled`) rewrites the commands so a
+     real deadband "maintain-setpoint" pump reaches the right temperature *before* each elevated-price
+     run and coasts/holds *through* it, instead of heating during the peak. For each run it enters at
+     `max(LP entry temp temps[a], binding comfort floor + coast_loss)` — where `coast_loss` is the
+     passive temperature drop over the run, so the buffer scales with the run length (a long evening
+     home-window peak → enter at 21 and coast down through it pump-off; a short morning bump → just
+     meet the floor, no bedroom over-warming) — and commits that setpoint in the cheap slots before
+     the run (only slots cheaper than the peak and above the floor already applying there), with a
+     setback to the floor through the run. A run gets **no** pre-charge when the house will passively
+     coast into it at that (unrounded) entry temperature anyway — otherwise, on a day the LP plans
+     no heat, rounding its coast temperature up a 0.5 step (20.3 → 20.5) invents a pre-heat right
+     before the peak. The pre-charge starts just-in-time
+     (`_latest_precharge_start`: as late as the slow house can still reach the setpoint, ~02:30 on a
+     cold morning, later when milder), not a fixed lead. A final `_cap_to_reachable` pass caps every
+     command at the warmest the house could physically be by that slot (flat-out heating from the
+     measured temp), so on all-day-expensive days it never commands an unreachable value (e.g. 21.5
+     when the slow house tops out ~20.9) — behaviour is unchanged, only the command stays truthful.
+     The predicted-temp trajectory returned for the UI is re-simulated from the final commands
+     (`_simulate_commanded_temps`), not the LP's raw continuous optimum, so the displayed line never
+     shows a temperature the setpoint isn't asking for. This covers both a floor step-up
+     into a peak (cold morning → pre-heat to *meet* 20.5 in cheap pre-dawn hours; the LP's own plan,
+     which the raw sub-resolution command otherwise defers until the pump hammers through the peak)
+     and a clearly-expensive peak (evening → buffer above the floor, then coast). The pre-charge
+     command is rounded *up* (a deadband pump only starts ~0.2 °C below its setpoint, so rounding
+     20.66 down to 20.5 left it idle and the heat landed in the peak), and the setback through a
+     run is skipped when `_coast_holds_floor` says the house can't coast through it without
+     dropping below the floor (cold all-day-expensive weekdays: a 19.5 afternoon setback just
+     forced a flat-out evening catch-up that still missed 20.5). The model is in **metered heat**:
+     `UA`/`C`/free gains `G`/weather-dependent capacity `thermal_max_heat_kw + slope·Tout` are fitted
+     against the pump's heat output with `scripts/fit_thermal_model.py`, never against the
+     electricity counter (the pre-2026-12 `UA 0.024 / C 6` set was, and under-stated cold-day
+     demand). Validate planner changes on actual compressor runs (`scripts/assess_preheat.py`), not
+     the commanded setpoint.
      See [documentation/heat_pump_preheat.md](documentation/heat_pump_preheat.md).
    - `battery_lp.py` — **whole-horizon linear program** (PuLP/GLPK) that decides each slot's
      battery mode in one global optimization: grid-charge, discharge-to-load, or hold. It honours

@@ -433,15 +433,42 @@ def get_gantt():
                 xs.append(pd.to_datetime(e['start'])); ys.append(e['setpoint'])
                 xs.append(pd.to_datetime(e['stop'])); ys.append(e['setpoint'])
             label = f"HP setpoint command{' ' + name if len(sp_by_device) > 1 else ''} (°C)"
+            sp_color = setpoint_colors[i % len(setpoint_colors)]
             fig.add_trace(
                 go.Scatter(
                     x=xs, y=ys, name=label, mode='lines',
-                    line=dict(color=setpoint_colors[i % len(setpoint_colors)], width=2.5, shape='hv'),
-                    hovertemplate='Set to <b>%{y:.1f} °C</b><extra>' + label + '</extra>',
+                    line=dict(color=sp_color, width=2.5, shape='hv'),
+                    hovertemplate='Set to <b>%{y:.1f} °C</b> at %{x|%a %H:%M}<extra>' + label + '</extra>',
                     showlegend=True
                 ),
                 row=hp_row, col=1
             )
+            # Make the time of every setpoint CHANGE readable: a dashed vertical gridline + a clock
+            # label at each step where the commanded value actually changes.
+            change_times, change_vals = [], []
+            prev_v = None
+            for e in entries:
+                if prev_v is None or abs(e['setpoint'] - prev_v) > 1e-9:
+                    change_times.append(pd.to_datetime(e['start']))
+                    change_vals.append(e['setpoint'])
+                prev_v = e['setpoint']
+            for ct in change_times:
+                fig.add_vline(x=ct, line=dict(color='rgba(130,130,130,0.35)', width=1, dash='dot'),
+                              row=hp_row, col=1)
+            if change_times:
+                fig.add_trace(
+                    go.Scatter(
+                        x=change_times, y=change_vals, mode='markers+text',
+                        marker=dict(color=sp_color, size=7),
+                        text=[ct.strftime('%H:%M') for ct in change_times],
+                        textposition='top center',
+                        textfont=dict(size=9, color=sp_color),
+                        cliponaxis=False,
+                        hovertemplate='%{x|%a %H:%M} → <b>%{y:.1f} °C</b><extra>setpoint change</extra>',
+                        showlegend=False
+                    ),
+                    row=hp_row, col=1
+                )
         # Predicted room temperature per device.
         temp_colors = ['#D81B60', '#AD1457', '#880E4F']
         for i, (name, temp_entries) in enumerate(thermal_temp.items()):
